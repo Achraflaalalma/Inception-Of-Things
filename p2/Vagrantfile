@@ -1,14 +1,20 @@
 Vagrant.configure("2") do |config|
   config.vm.box = "debian/bookworm64"
   config.vm.box_check_update = false
+  config.vm.synced_folder ".", "/vagrant", type: "rsync"
 
   config.vm.define "alaalalmS" do |server|
     server.vm.hostname = "alaalalmS"
     server.vm.network "private_network", ip: "192.168.56.110"
+    # no root on host: reach the ingress through forwarded ports
+    server.vm.network "forwarded_port", guest: 80, host: 8080
 
-    server.vm.provider :libvirt do |lv|
-      lv.memory = 2048
-      lv.cpus = 2
+    server.vm.provider "qemu" do |qe|
+      qe.memory = "1024"
+      qe.smp = 1
+      qe.advanced_network = true
+      qe.net_mode = :socket
+      qe.socket_opts = "listen=127.0.0.1:41235"
     end
 
     server.vm.provision "shell", path: "scripts/server.sh"
