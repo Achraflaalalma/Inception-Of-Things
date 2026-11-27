@@ -1,7 +1,7 @@
 #!/bin/bash
 set -uo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 VAGRANT_PROJECTS=("p1" "p2")
 K3D_CLUSTERS=("dev-cluster" "bonus-cluster")
@@ -20,21 +20,16 @@ clean_port_forwards() {
 
     for pid_file in \
         /tmp/bonus-gitlab-port-forward.pid \
-        /tmp/bonus-argocd-port-forward.pid \
-        /tmp/p3-argocd-port-forward.pid
+        /tmp/bonus-argocd-port-forward.pid
     do
         if [ -f "$pid_file" ]; then
             kill "$(cat "$pid_file")" 2>/dev/null || true
-            rm -f "$pid_file"
+            rm -f "$pid_file" "${pid_file%.pid}.log"
         fi
     done
 
     pkill -f "kubectl port-forward svc/argocd-server" 2>/dev/null || true
-    pkill -f "kubectl port-forward svc/gitlab-webservice-default" 2>/dev/null || true
-
-    rm -f /tmp/bonus-gitlab-port-forward.log
-    rm -f /tmp/bonus-argocd-port-forward.log
-    rm -f /tmp/p3-argocd-port-forward.log
+    pkill -f "kubectl port-forward -n gitlab svc/gitlab" 2>/dev/null || true
 }
 
 # ------------------------------------------------------------
@@ -55,7 +50,6 @@ clean_vagrant_projects() {
             vagrant destroy -f 2>/dev/null || true
 
             rm -rf .vagrant
-            rm -f token
         fi
     done
 
@@ -78,7 +72,7 @@ clean_libvirt_domains() {
 
     mapfile -t domains < <(
         sudo virsh -c qemu:///system list --all --name 2>/dev/null | \
-        grep -E "^(p1|p2)_" || true
+        grep -xE "alaalalmSW?" || true
     )
 
     if [ "${#domains[@]}" -eq 0 ]; then
@@ -154,9 +148,6 @@ clean_docker_leftovers() {
 clean_generated_files() {
     info "Cleaning generated local files"
 
-    rm -f "$ROOT_DIR/p1/token"
-    rm -f "$ROOT_DIR/p2/token"
-
     rm -rf "$ROOT_DIR/p1/.vagrant"
     rm -rf "$ROOT_DIR/p2/.vagrant"
 
@@ -177,7 +168,7 @@ print_status() {
     echo ""
     echo "libvirt p1/p2 domains:"
     sudo virsh -c qemu:///system list --all --name 2>/dev/null | \
-        grep -E "^(p1|p2)_" || echo "No p1/p2 libvirt domains"
+        grep -xE "alaalalmSW?" || echo "No p1/p2 libvirt domains"
 
     echo ""
     echo "k3d clusters:"

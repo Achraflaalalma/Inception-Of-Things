@@ -1,33 +1,38 @@
+# p1: K3s server (alaalalmS) + K3s agent (alaalalmSW) on libvirt/KVM
+# Box "debian-13" (Debian 13, host CPU arch) is added by scripts/setup-host.sh
+K3S_TOKEN = "iot-p1-shared-token"
+ARM_HOST = RbConfig::CONFIG["host_cpu"].match?(/aarch64|arm64/)
+
 Vagrant.configure("2") do |config|
-  config.vm.box = "debian/bookworm64"
-  config.vm.box_check_update = false
+  config.vm.box = "debian-13"
   config.vm.synced_folder ".", "/vagrant", disabled: true
 
-  # QEMU (user-level, no root): dual NIC, VMs linked by a point-to-point socket
-  config.vm.provider "qemu" do |qe|
-    qe.memory = "1024"
-    qe.smp = 1
-    qe.advanced_network = true
-    qe.net_mode = :socket
+  config.vm.provider "libvirt" do |lv|
+    lv.default_prefix = ""   # VM names are exactly alaalalmS / alaalalmSW
+    lv.cpus = 1
+    lv.memory = 1024
+    if ARM_HOST
+      # ARM guests boot with UEFI and have no PC devices (PS/2, VGA)
+      lv.machine_type = "virt"
+      lv.cpu_mode = "host-passthrough"
+      lv.loader = "/usr/share/AAVMF/AAVMF_CODE.fd"
+      lv.features = ["acpi"]
+      lv.graphics_type = "none"
+      lv.inputs = []
+    end
   end
 
   config.vm.define "alaalalmS" do |server|
     server.vm.hostname = "alaalalmS"
     server.vm.network "private_network", ip: "192.168.56.110"
-    server.vm.provider "qemu" do |qe|
-      qe.ssh_port = "50022"
-      qe.socket_opts = "listen=127.0.0.1:41234"
-    end
-    server.vm.provision "shell", path: "scripts/server.sh"
+    server.vm.provider("libvirt") { |lv| lv.nvram = "/var/lib/libvirt/qemu/nvram/p1_alaalalmS_VARS.fd" if ARM_HOST }
+    server.vm.provision "shell", path: "scripts/server.sh", env: { "K3S_TOKEN" => K3S_TOKEN }
   end
 
   config.vm.define "alaalalmSW" do |worker|
     worker.vm.hostname = "alaalalmSW"
     worker.vm.network "private_network", ip: "192.168.56.111"
-    worker.vm.provider "qemu" do |qe|
-      qe.ssh_port = "50023"
-      qe.socket_opts = "connect=127.0.0.1:41234"
-    end
-    worker.vm.provision "shell", path: "scripts/worker.sh"
+    worker.vm.provider("libvirt") { |lv| lv.nvram = "/var/lib/libvirt/qemu/nvram/p1_alaalalmSW_VARS.fd" if ARM_HOST }
+    worker.vm.provision "shell", path: "scripts/worker.sh", env: { "K3S_TOKEN" => K3S_TOKEN }
   end
 end

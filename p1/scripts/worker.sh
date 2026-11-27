@@ -1,32 +1,27 @@
 #!/bin/bash
-set -e
+# K3s in agent mode, joining the server at 192.168.56.110
+set -euo pipefail
 
-# vagrant-qemu does not configure the private NIC inside the guest
-ip addr add 192.168.56.111/24 dev eth1 2>/dev/null || true
-ip link set eth1 up
-cat > /etc/systemd/system/private-nic.service <<UNIT
-[Unit]
-Before=network-online.target k3s.service k3s-agent.service
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/bin/sh -c "ip addr add 192.168.56.111/24 dev eth1 || true; ip link set eth1 up"
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl enable private-nic.service
+NODE_IP="192.168.56.111"
+SERVER_IP="192.168.56.110"
 
-apt-get update
-apt-get install -y curl
+IFACE="$(ip -o -4 addr show | awk -v ip="$NODE_IP" 'index($4, ip "/") == 1 {print $2; exit}')"
+if [ -z "$IFACE" ]; then
+    echo "Error: no interface has $NODE_IP" >&2
+    exit 1
+fi
 
-until timeout 2 bash -c "cat < /dev/null > /dev/tcp/192.168.56.110/6443" 2>/dev/null; do
+command -v curl >/dev/null || { apt-get update && apt-get install -y curl; }
+
+echo "Waiting for the K3s server API..."
+until timeout 2 bash -c "cat < /dev/null > /dev/tcp/$SERVER_IP/6443" 2>/dev/null; do
     sleep 2
 done
 
-TOKEN=iot-shared-token
-
 curl -sfL https://get.k3s.io | \
-K3S_URL="https://192.168.56.110:6443" \
-K3S_TOKEN="$TOKEN" \
-INSTALL_K3S_EXEC="agent --node-ip=192.168.56.111 --flannel-iface=eth1" \
-sh -
+    K3S_URL="https://$SERVER_IP:6443" \
+    K3S_TOKEN="$K3S_TOKEN" \
+    INSTALL_K3S_EXEC="agent --node-ip=$NODE_IP --flannel-iface=$IFACE" \
+    sh -
+
+echo "K3s agent ready on $NODE_IP ($IFACE)"

@@ -1,405 +1,185 @@
 #!/bin/bash
+# Bonus: p3 setup, but Argo CD pulls the app from a local GitLab (namespace "gitlab").
+# Separate cluster and ports from p3, so both can be shown:
+#   GitLab http://localhost:8081 | Argo CD https://localhost:8082 | app http://localhost:8889
 set -euo pipefail
 
-# ============================================================
-# Bonus installer
-# No conflict with p3:
-# - p3 uses:    dev-cluster + Argo CD 8080
-# - bonus uses: bonus-cluster + GitLab 8081 + Argo CD 8082
-# ============================================================
-
-# -----------------------------
-# Configuration
-# -----------------------------
-
 CLUSTER_NAME="bonus-cluster"
+GITLAB_PORT="8081"     # must match external_url in confs/gitlab.yaml
+ARGOCD_PORT="8082"
+APP_PORT="8889"        # -> NodePort 30888 of the app Service
+APP_NAME="playground"
+PROJECT_PATH="alaalalm-iot"
 
-GITHUB_REPO_URL="https://github.com/Achraflaalalma/alaalalm-iot.git"
-
-GITLAB_PROJECT_NAME="alaalalm-iot"
-GITLAB_PROJECT_PATH="alaalalm-iot"
-GITLAB_TOKEN="glpat-local-token-1234567890"
-
-GITLAB_LOCAL_PORT="8081"
-ARGOCD_LOCAL_PORT="8082"
-
-GITLAB_LOCAL_URL="http://localhost:${GITLAB_LOCAL_PORT}"
-GITLAB_CLUSTER_URL="http://gitlab-webservice-default.gitlab.svc.cluster.local:8181"
-
-ARGOCD_LOCAL_URL="https://localhost:${ARGOCD_LOCAL_PORT}"
-
+GITLAB_URL="http://localhost:${GITLAB_PORT}"
+REPO_URL="${GITLAB_URL}/root/${PROJECT_PATH}.git"
 GITLAB_PF_PID="/tmp/bonus-gitlab-port-forward.pid"
 ARGOCD_PF_PID="/tmp/bonus-argocd-port-forward.pid"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BONUS_DIR="$(dirname "$SCRIPT_DIR")"
+CONFS_DIR="$(dirname "$SCRIPT_DIR")/confs"
 
-# -----------------------------
-# Helpers
-# -----------------------------
+info() { echo ""; echo "=> $1"; }
 
-info() {
-    echo ""
-    echo "=> $1"
-}
-
-die() {
-    echo "Error: $1" >&2
-    exit 1
-}
-
-require_file() {
-    if [ ! -f "$1" ]; then
-        die "Missing file: $1"
+# Runs "kubectl port-forward" in the background, replacing a previous one
+port_forward() { # <pid-file> <namespace> <service> <local:remote>
+    if [ -f "$1" ]; then
+        kill "$(cat "$1")" 2>/dev/null || true
     fi
+    kubectl port-forward -n "$2" "svc/$3" "$4" >"${1%.pid}.log" 2>&1 &
+    echo $! > "$1"
 }
 
 # -----------------------------
-# Host setup
+# Host tools
 # -----------------------------
 
-install_host_dependencies() {
-    info "Installing host dependencies"
+info "Installing host dependencies"
+sudo apt-get update
+sudo apt-get install -y docker.io curl git ca-certificates openssl
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
 
-    sudo apt update
-    sudo apt install -y docker.io curl git ca-certificates
-}
-
-start_docker() {
-    info "Starting Docker"
-
-    sudo systemctl enable docker
-    sudo systemctl start docker
-}
-
-ensure_docker_access() {
-    info "Checking Docker access"
-
-    sudo usermod -aG docker "$USER" || true
-
-    if ! docker ps >/dev/null 2>&1; then
-        echo "Re-executing script with docker group..."
-        exec sg docker "bash \"$SCRIPT_DIR/install.sh\""
+if ! docker ps >/dev/null 2>&1; then
+    if [ -n "${IOT_DOCKER_REEXEC:-}" ]; then
+        echo "Error: Docker is still not reachable" >&2
+        exit 1
     fi
-}
+    echo "Re-executing script with docker group..."
+    export IOT_DOCKER_REEXEC=1
+    exec sg docker "bash '$SCRIPT_DIR/install.sh'"
+fi
 
-install_kubectl() {
-    if command -v kubectl >/dev/null 2>&1; then
-        echo "kubectl already installed"
-        return
-    fi
-
+if ! command -v kubectl >/dev/null 2>&1; then
     info "Installing kubectl"
+    ARCH="$(dpkg --print-architecture)"
+    curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/$ARCH/kubectl"
+    sudo install -m 0755 kubectl /usr/local/bin/kubectl
+    rm -f kubectl
+fi
 
-    curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-    chmod +x kubectl
-    sudo mv kubectl /usr/local/bin/
-}
-
-install_k3d() {
-    if command -v k3d >/dev/null 2>&1; then
-        echo "k3d already installed"
-        return
-    fi
-
+if ! command -v k3d >/dev/null 2>&1; then
     info "Installing k3d"
-
     curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
-}
-
-install_helm() {
-    if command -v helm >/dev/null 2>&1; then
-        echo "Helm already installed"
-        return
-    fi
-
-    info "Installing Helm"
-
-    curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
-}
+fi
 
 # -----------------------------
-# Cluster
+# Cluster + namespaces
 # -----------------------------
 
-create_cluster() {
-    info "Creating k3d cluster: $CLUSTER_NAME"
+info "Creating k3d cluster: $CLUSTER_NAME"
+if ! k3d cluster list | grep -q "^${CLUSTER_NAME} "; then
+    k3d cluster create "$CLUSTER_NAME" --servers 1 --agents 0 --no-lb --api-port 6551 \
+        -p "${APP_PORT}:30888@server:0:direct"
+else
+    echo "Cluster already exists: $CLUSTER_NAME (starting it if stopped)"
+    k3d cluster start "$CLUSTER_NAME"
+fi
+k3d kubeconfig merge "$CLUSTER_NAME" --kubeconfig-switch-context
+until kubectl get nodes >/dev/null 2>&1; do
+    sleep 2    # API not ready yet (fresh or restarted cluster)
+done
 
-    if ! k3d cluster list | grep -q "^${CLUSTER_NAME}"; then
-        k3d cluster create "$CLUSTER_NAME" --servers 1 --agents 0 --no-lb
-    else
-        echo "Cluster already exists: $CLUSTER_NAME"
-    fi
-
-    k3d kubeconfig merge "$CLUSTER_NAME" --kubeconfig-switch-context
-}
-
-create_namespaces() {
-    info "Creating namespaces"
-
-    kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
-    kubectl create namespace dev --dry-run=client -o yaml | kubectl apply -f -
-    kubectl create namespace gitlab --dry-run=client -o yaml | kubectl apply -f -
-}
+for ns in argocd dev gitlab; do
+    kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+done
 
 # -----------------------------
-# Argo CD
+# Argo CD + GitLab (installed in parallel, GitLab takes several minutes)
 # -----------------------------
 
-install_argocd() {
-    info "Installing Argo CD"
+info "Installing Argo CD"
+kubectl apply --server-side -n argocd \
+    -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 
-    kubectl apply \
-        --server-side \
-        -n argocd \
-        -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+info "Installing GitLab"
+if ! kubectl get secret gitlab-root -n gitlab >/dev/null 2>&1; then
+    kubectl create secret generic gitlab-root -n gitlab \
+        --from-literal=password="$(openssl rand -hex 16)"
+fi
+kubectl apply -f "$CONFS_DIR/gitlab.yaml"
 
-    kubectl rollout status deployment/argocd-server \
-        -n argocd \
-        --timeout=300s
-}
+kubectl rollout status deployment/argocd-server -n argocd --timeout=300s
+echo "Waiting for GitLab (first start takes 5-10 minutes)..."
+kubectl rollout status deployment/gitlab -n gitlab --timeout=1800s
 
-start_argocd_port_forward() {
-    info "Starting Argo CD port-forward on ${ARGOCD_LOCAL_URL}"
+GITLAB_PASSWORD="$(kubectl get secret gitlab-root -n gitlab -o jsonpath='{.data.password}' | base64 -d)"
 
-    if [ -f "$ARGOCD_PF_PID" ]; then
-        kill "$(cat "$ARGOCD_PF_PID")" 2>/dev/null || true
-        rm -f "$ARGOCD_PF_PID"
-    fi
-
-    kubectl port-forward svc/argocd-server \
-        -n argocd \
-        "${ARGOCD_LOCAL_PORT}:443" >/tmp/bonus-argocd-port-forward.log 2>&1 &
-
-    echo $! > "$ARGOCD_PF_PID"
-
-    sleep 2
-}
-
-get_argocd_password() {
-    ARGO_PASS="$(kubectl -n argocd get secret argocd-initial-admin-secret \
-        -o jsonpath="{.data.password}" | base64 -d)"
-}
-
-apply_argocd_application() {
-    info "Applying Argo CD Application"
-
-    require_file "$BONUS_DIR/confs/application.yaml"
-
-    kubectl apply -f "$BONUS_DIR/confs/application.yaml"
-}
+port_forward "$GITLAB_PF_PID" gitlab gitlab "${GITLAB_PORT}:${GITLAB_PORT}"
+until curl -sf "$GITLAB_URL/users/sign_in" >/dev/null; do
+    sleep 5
+done
 
 # -----------------------------
-# GitLab
+# GitLab project with the app manifests
 # -----------------------------
 
-install_gitlab() {
-    info "Installing GitLab"
-
-    helm repo add gitlab https://charts.gitlab.io >/dev/null 2>&1 || true
-    helm repo update
-
-    helm upgrade --install gitlab gitlab/gitlab \
-        --version 9.6.1 \
-        -n gitlab \
-        --set global.hosts.domain=gitlab.local \
-        --set global.hosts.https=false \
-        --set global.ingress.enabled=false \
-        --set global.ingress.configureCertmanager=false \
-        --set installCertmanager=false \
-        --set certmanager-issuer.email=admin@example.com \
-        --set nginx-ingress.enabled=false \
-        --set prometheus.install=false \
-        --set gitlab-runner.install=false \
-        --set registry.enabled=false \
-        --set gitlab.kas.enabled=false \
-        --set gitlab.gitlab-pages.enabled=false \
-        --set gitlab.webservice.minReplicas=1 \
-        --set gitlab.webservice.maxReplicas=1 \
-        --set gitlab.sidekiq.minReplicas=1 \
-        --set gitlab.sidekiq.maxReplicas=1 \
-        --set gitlab.gitlab-shell.minReplicas=1 \
-        --set gitlab.gitlab-shell.maxReplicas=1 \
-        --set minio.persistence.enabled=false \
-        --set postgresql.primary.persistence.enabled=false \
-        --set redis.master.persistence.enabled=false \
-        --timeout 35m
-}
-
-wait_for_gitlab() {
-    info "Waiting for GitLab deployments"
-
-    kubectl rollout status deployment/gitlab-webservice-default \
-        -n gitlab \
-        --timeout=2400s
-
-    kubectl rollout status deployment/gitlab-toolbox \
-        -n gitlab \
-        --timeout=1200s
-}
-
-start_gitlab_port_forward() {
-    info "Starting GitLab port-forward on ${GITLAB_LOCAL_URL}"
-
-    if [ -f "$GITLAB_PF_PID" ]; then
-        kill "$(cat "$GITLAB_PF_PID")" 2>/dev/null || true
-        rm -f "$GITLAB_PF_PID"
-    fi
-
-    kubectl port-forward svc/gitlab-webservice-default \
-        -n gitlab \
-        "${GITLAB_LOCAL_PORT}:8181" >/tmp/bonus-gitlab-port-forward.log 2>&1 &
-
-    echo $! > "$GITLAB_PF_PID"
-
-    sleep 10
-
-    info "Waiting for GitLab HTTP"
-
-    until curl -s "$GITLAB_LOCAL_URL/users/sign_in" >/dev/null 2>&1; do
-        sleep 10
-    done
-}
-
-get_gitlab_password() {
-    GITLAB_ROOT_PASSWORD="$(kubectl get secret gitlab-gitlab-initial-root-password \
-        -n gitlab \
-        -o jsonpath="{.data.password}" | base64 -d)"
-}
-
-create_gitlab_project() {
-    info "Creating GitLab token and project"
-
-    TOOLBOX_POD="$(kubectl get pod -n gitlab \
-        -l app=toolbox \
-        -o jsonpath="{.items[0].metadata.name}")"
-
-    kubectl exec -n gitlab "$TOOLBOX_POD" -c toolbox -- gitlab-rails runner "
+info "Creating public GitLab project root/$PROJECT_PATH"
+kubectl exec -n gitlab deploy/gitlab -- gitlab-rails runner "
 user = User.find_by_username('root')
-
-token = user.personal_access_tokens.find_by_name('local-argo-token')
-token.destroy if token
-
-token = user.personal_access_tokens.create!(
-  name: 'local-argo-token',
-  scopes: [:api, :read_repository, :write_repository],
-  expires_at: 1.year.from_now
-)
-
-token.set_token('$GITLAB_TOKEN')
-token.save!
-
-project = Project.find_by_full_path('root/$GITLAB_PROJECT_PATH')
-
-unless project
-  project = Projects::CreateService.new(
-    user,
-    {
-      name: '$GITLAB_PROJECT_NAME',
-      path: '$GITLAB_PROJECT_PATH',
-      namespace_id: user.namespace.id,
-      visibility_level: Gitlab::VisibilityLevel::PUBLIC
-    }
-  ).execute
+unless Project.find_by_full_path('root/$PROJECT_PATH')
+  project = Projects::CreateService.new(user,
+    name: '$PROJECT_PATH', path: '$PROJECT_PATH',
+    namespace_id: user.namespace.id,
+    visibility_level: Gitlab::VisibilityLevel::PUBLIC).execute
+  raise project.errors.full_messages.join(', ') unless project.persisted?
 end
-
-puts 'GitLab token and project are ready'
+puts 'Project ready'
 "
-}
 
-push_repo_to_gitlab() {
-    info "Cloning GitHub repo and pushing it to local GitLab"
+AUTH_HEADER="Authorization: Basic $(printf 'root:%s' "$GITLAB_PASSWORD" | base64 | tr -d '\n')"
 
+# Seed only an empty project, so a re-run never undoes a v2 change
+if [ -z "$(git ls-remote "$REPO_URL" main)" ]; then
+    info "Pushing the app manifests (v1) to GitLab"
     TMP_REPO="$(mktemp -d)"
-
-    git clone "$GITHUB_REPO_URL" "$TMP_REPO"
-
-    pushd "$TMP_REPO" >/dev/null
-
-    git remote remove origin 2>/dev/null || true
-    git remote add origin "http://root:${GITLAB_TOKEN}@localhost:${GITLAB_LOCAL_PORT}/root/${GITLAB_PROJECT_PATH}.git"
-
-    git branch -M main
-    git push -u origin main --force
-
-    popd >/dev/null
-
+    mkdir "$TMP_REPO/confs"
+    cp "$CONFS_DIR"/app/*.yaml "$TMP_REPO/confs/"
+    git -C "$TMP_REPO" init -q -b main
+    git -C "$TMP_REPO" add .
+    git -C "$TMP_REPO" -c user.name="IoT bonus" -c user.email="iot@localhost" commit -q -m "playground v1"
+    git -C "$TMP_REPO" -c http.extraHeader="$AUTH_HEADER" push -q "$REPO_URL" main
     rm -rf "$TMP_REPO"
-}
+else
+    echo "Project already has a main branch, not overwriting it"
+fi
 
 # -----------------------------
-# Summary
+# Argo CD application
 # -----------------------------
 
-print_summary() {
-    cat <<EOF
+info "Applying Argo CD application"
+kubectl apply -f "$CONFS_DIR/application.yaml"
+
+echo "Waiting for Argo CD to deploy the app in dev..."
+until kubectl get deployment "$APP_NAME" -n dev >/dev/null 2>&1; do
+    sleep 5
+done
+kubectl rollout status deployment/"$APP_NAME" -n dev --timeout=300s
+
+port_forward "$ARGOCD_PF_PID" argocd argocd-server "${ARGOCD_PORT}:443"
+ARGO_PASS="$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)"
+
+cat <<EOF
 
 =====================================
- GitLab
+ GitLab   $GITLAB_URL
 =====================================
-URL:      $GITLAB_LOCAL_URL
 Username: root
-Password: $GITLAB_ROOT_PASSWORD
-Project:  $GITLAB_LOCAL_URL/root/$GITLAB_PROJECT_PATH
+Password: $GITLAB_PASSWORD
+Project:  $GITLAB_URL/root/$PROJECT_PATH
 
 =====================================
- Argo CD
+ Argo CD  https://localhost:$ARGOCD_PORT
 =====================================
-URL:      $ARGOCD_LOCAL_URL
 Username: admin
 Password: $ARGO_PASS
 
 =====================================
- Cluster
+ App
 =====================================
-Name:     $CLUSTER_NAME
+curl http://localhost:$APP_PORT/
 
-=====================================
- Useful checks
-=====================================
-kubectl get pods -n gitlab
-kubectl get pods -n argocd
-kubectl get pods -n dev
-kubectl get application -n argocd
-kubectl get application bonus-playground -n argocd
-
-=====================================
- Port-forward logs
-=====================================
-GitLab:   /tmp/bonus-gitlab-port-forward.log
-Argo CD:  /tmp/bonus-argocd-port-forward.log
-
+Change version: edit confs/deployment.yaml (v1 -> v2) in the GitLab
+project (web UI, or git clone $REPO_URL), then watch Argo CD sync.
 EOF
-}
-
-# ============================================================
-# Main
-# ============================================================
-
-install_host_dependencies
-start_docker
-ensure_docker_access
-
-install_kubectl
-install_k3d
-install_helm
-
-create_cluster
-create_namespaces
-
-install_argocd
-
-install_gitlab
-wait_for_gitlab
-start_gitlab_port_forward
-get_gitlab_password
-
-create_gitlab_project
-push_repo_to_gitlab
-
-apply_argocd_application
-
-start_argocd_port_forward
-get_argocd_password
-
-print_summary

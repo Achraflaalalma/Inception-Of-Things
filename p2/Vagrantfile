@@ -1,22 +1,32 @@
+# p2: one K3s server (alaalalmS) running 3 apps behind the Traefik Ingress
+# Box "debian-13" (Debian 13, host CPU arch) is added by scripts/setup-host.sh
+ARM_HOST = RbConfig::CONFIG["host_cpu"].match?(/aarch64|arm64/)
+
 Vagrant.configure("2") do |config|
-  config.vm.box = "debian/bookworm64"
-  config.vm.box_check_update = false
-  config.vm.synced_folder ".", "/vagrant", type: "rsync"
+  config.vm.box = "debian-13"
+  config.vm.synced_folder ".", "/vagrant", disabled: true
 
   config.vm.define "alaalalmS" do |server|
     server.vm.hostname = "alaalalmS"
     server.vm.network "private_network", ip: "192.168.56.110"
-    # no root on host: reach the ingress through forwarded ports
-    server.vm.network "forwarded_port", guest: 80, host: 8080
 
-    server.vm.provider "qemu" do |qe|
-      qe.memory = "1024"
-      qe.smp = 1
-      qe.advanced_network = true
-      qe.net_mode = :socket
-      qe.socket_opts = "listen=127.0.0.1:41235"
+    server.vm.provider "libvirt" do |lv|
+      lv.default_prefix = ""   # VM name is exactly alaalalmS
+      lv.cpus = 1
+      lv.memory = 1024
+      if ARM_HOST
+        # ARM guests boot with UEFI and have no PC devices (PS/2, VGA)
+        lv.machine_type = "virt"
+        lv.cpu_mode = "host-passthrough"
+        lv.loader = "/usr/share/AAVMF/AAVMF_CODE.fd"
+        lv.nvram = "/var/lib/libvirt/qemu/nvram/p2_alaalalmS_VARS.fd"
+        lv.features = ["acpi"]
+        lv.graphics_type = "none"
+        lv.inputs = []
+      end
     end
 
+    server.vm.provision "file", source: "confs", destination: "/tmp/confs"
     server.vm.provision "shell", path: "scripts/server.sh"
   end
 end

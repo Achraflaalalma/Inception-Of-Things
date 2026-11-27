@@ -1,3 +1,4 @@
+.vagrant/
 node_modules
-# en.subject.pdf
-# package*.json
+package.json
+package-lock.json
